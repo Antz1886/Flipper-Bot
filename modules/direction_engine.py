@@ -369,9 +369,15 @@ def evaluate_tick_bias(
                 0.45,
                 f"{align_desc}, but overextended (RSI {tick_rsi:.1f}, Z {z_score:+.2f}). Waiting for dip.",
             )
+        if tick_rsi < 30.0 or z_score < -1.35:
+            return (
+                "CALL",
+                0.45,
+                f"{align_desc} dip collapsing with runaway downward momentum (RSI {tick_rsi:.1f}, Z {z_score:+.2f}). Awaiting exhaustion.",
+            )
 
-        # Persistent Trend Continuation: When H > threshold, trend-following momentum has dominant edge
-        if is_persistent_trend and is_uptrend and last_tick_up and er >= 0.38 and tick_rsi <= 65.0:
+        # Persistent Trend Continuation: When H > threshold and momentum is in bullish half (50-65)
+        if is_persistent_trend and is_uptrend and last_tick_up and er >= 0.38 and 50.0 <= tick_rsi <= 65.0:
             conv = 0.94 if dual_htf_aligned else 0.88
             return (
                 "CALL",
@@ -380,7 +386,7 @@ def evaluate_tick_bias(
             )
 
         # High-conviction structural pullback: Discount + Confirmed tick bounce + Directional efficiency
-        is_discount = (z_score <= -0.5) or (tick_rsi <= 50.0) or (current_price <= lower_bb)
+        is_discount = (-1.35 <= z_score <= -0.4) or (32.0 <= tick_rsi <= 52.0) or (current_price <= lower_bb and z_score >= -1.35)
         is_reversal_confirmed = last_tick_up and (down_ticks >= 1)
         if is_discount and is_reversal_confirmed and er >= er_threshold:
             # If persistent trend, require confirmed bounce to avoid catching falling knife
@@ -390,7 +396,7 @@ def evaluate_tick_bias(
                 conv,
                 f"{align_desc} + Deep dip structural entry (Z {z_score:+.2f}, RSI {tick_rsi:.1f}, up-reversal confirmed)",
             )
-        elif dual_htf_aligned and is_uptrend and last_tick_up and er >= 0.45 and tick_rsi <= 56.0:
+        elif dual_htf_aligned and is_uptrend and last_tick_up and er >= 0.45 and 45.0 <= tick_rsi <= 58.0:
             return (
                 "CALL",
                 0.90,
@@ -412,9 +418,15 @@ def evaluate_tick_bias(
                 0.45,
                 f"{align_desc}, but oversold (RSI {tick_rsi:.1f}, Z {z_score:+.2f}). Waiting for bounce.",
             )
+        if tick_rsi > 70.0 or z_score > 1.35:
+            return (
+                "PUT",
+                0.45,
+                f"{align_desc} bounce overextended with runaway momentum (RSI {tick_rsi:.1f}, Z {z_score:+.2f}). Awaiting exhaustion.",
+            )
 
-        # Persistent Trend Continuation: When H > threshold, downtrend momentum has dominant edge
-        if is_persistent_trend and is_downtrend and last_tick_down and er >= 0.38 and tick_rsi >= 35.0:
+        # Persistent Trend Continuation: When H > threshold and momentum is in bearish half (35-50)
+        if is_persistent_trend and is_downtrend and last_tick_down and er >= 0.38 and 35.0 <= tick_rsi <= 50.0:
             conv = 0.94 if dual_htf_aligned else 0.88
             return (
                 "PUT",
@@ -423,7 +435,7 @@ def evaluate_tick_bias(
             )
 
         # High-conviction structural bounce fade: Premium + Confirmed tick rejection + Directional efficiency
-        is_premium = (z_score >= 0.5) or (tick_rsi >= 50.0) or (current_price >= upper_bb)
+        is_premium = (0.4 <= z_score <= 1.35) or (48.0 <= tick_rsi <= 68.0) or (current_price >= upper_bb and z_score <= 1.35)
         is_reversal_confirmed = last_tick_down and (up_ticks >= 1)
         if is_premium and is_reversal_confirmed and er >= er_threshold:
             conv = 0.94 if dual_htf_aligned else 0.86
@@ -432,7 +444,7 @@ def evaluate_tick_bias(
                 conv,
                 f"{align_desc} + Bounce fade structural entry (Z {z_score:+.2f}, RSI {tick_rsi:.1f}, down-reversal confirmed)",
             )
-        elif dual_htf_aligned and is_downtrend and last_tick_down and er >= 0.45 and tick_rsi >= 44.0:
+        elif dual_htf_aligned and is_downtrend and last_tick_down and er >= 0.45 and 42.0 <= tick_rsi <= 55.0:
             return (
                 "PUT",
                 0.90,

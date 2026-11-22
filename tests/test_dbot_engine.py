@@ -139,6 +139,43 @@ class TestDirectionEngine(unittest.TestCase):
         self.assertGreaterEqual(conv_res, 0.88)
         self.assertIn("persistent impulse continuation", rationale)
 
+    def test_bearish_htf_runaway_squeeze_veto(self):
+        # Violently rising ticks in a Bearish HTF environment (short squeeze)
+        prices = [1500.0 + (i * 1.5) for i in range(25)] + [1537.5, 1537.2]
+        dir_res, conv_res, rationale = evaluate_tick_bias(
+            prices=prices,
+            htf_trend="BEARISH",
+            tick_rsi=78.5,
+        )
+        self.assertEqual(dir_res, "PUT")
+        self.assertLessEqual(conv_res, 0.45)
+        self.assertIn("bounce overextended with runaway momentum", rationale)
+
+    def test_bullish_htf_falling_knife_veto(self):
+        # Violently falling ticks in a Bullish HTF environment (waterfall collapse)
+        prices = [1550.0 - (i * 1.5) for i in range(25)] + [1512.5, 1512.8]
+        dir_res, conv_res, rationale = evaluate_tick_bias(
+            prices=prices,
+            htf_trend="BULLISH",
+            tick_rsi=22.0,
+        )
+        self.assertEqual(dir_res, "CALL")
+        self.assertLessEqual(conv_res, 0.45)
+        self.assertIn("dip collapsing with runaway downward momentum", rationale)
+
+    def test_bearish_controlled_bounce_fade_entry(self):
+        # Controlled pullback up into resistance, followed by tick down rejection
+        prices = [1600.0 - (i * 0.3) for i in range(20)] + [1594.5, 1595.0, 1594.8]
+        dir_res, conv_res, rationale = evaluate_tick_bias(
+            prices=prices,
+            htf_trend="BEARISH",
+            tick_rsi=54.0,
+            dual_htf_aligned=True,
+        )
+        self.assertEqual(dir_res, "PUT")
+        self.assertGreaterEqual(conv_res, 0.86)
+        self.assertIn("Bounce fade structural entry", rationale)
+
 
 class TestDBotEngine(unittest.TestCase):
     def setUp(self):
