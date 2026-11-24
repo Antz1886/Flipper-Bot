@@ -148,14 +148,16 @@ BOT_MODE                    = os.getenv("BOT_MODE", "DBOT").upper()
 # ─── Deriv Bot (DBot) Execution Engine Configuration ──────────────────────────
 DBOT_SYMBOL                 = os.getenv("DBOT_SYMBOL", "1HZ100V")
 DBOT_DIRECTION_MODE         = os.getenv("DBOT_DIRECTION_MODE", "DYNAMIC").upper() # "DYNAMIC", "TREND_FOLLOW", "PUT", "CALL"
+DBOT_DIRECTION_BIAS         = os.getenv("DBOT_DIRECTION_BIAS", "PUT_PREFERRED").upper() # "PUT_PREFERRED", "PUT_ONLY", "DYNAMIC"
 DBOT_CONTRACT_TYPE          = os.getenv("DBOT_CONTRACT_TYPE", "PUT").upper()     # Baseline fallback: "PUT" (Fall) or "CALL" (Rise)
-# Contract Category: "HIGHER_LOWER" (High Win-Rate Barrier Offset >=74%) or "RISE_FALL" (Standard 50/50 binary)
-DBOT_CONTRACT_CATEGORY      = os.getenv("DBOT_CONTRACT_CATEGORY", "HIGHER_LOWER").upper()
-DBOT_BARRIER_OFFSET_ATR     = float(os.getenv("DBOT_BARRIER_OFFSET_ATR", "1.5"))  # 1.5x ATR buffer yields >=74% win probability
+# Contract Category: "RISE_FALL" (Quant Recommended: ~95% payout, P_be=51.3%) or "HIGHER_LOWER" (Barrier Offset, P_be=63.1%)
+DBOT_CONTRACT_CATEGORY      = os.getenv("DBOT_CONTRACT_CATEGORY", "RISE_FALL").upper()
+DBOT_BARRIER_OFFSET_ATR     = float(os.getenv("DBOT_BARRIER_OFFSET_ATR", "1.5"))  # 1.5x ATR buffer (if using HIGHER_LOWER)
 DBOT_ADAPTIVE_DURATION      = os.getenv("DBOT_ADAPTIVE_DURATION", "true").lower() == "true" # Adaptive duration for HTF setups
 DBOT_HTF_DURATION           = int(os.getenv("DBOT_HTF_DURATION", "30"))           # 30s duration for HTF trend continuation
 DBOT_DURATION               = int(os.getenv("DBOT_DURATION", "15"))              # 15s default duration for 1HZ100V
 DBOT_DURATION_UNIT          = os.getenv("DBOT_DURATION_UNIT", "s")               # "s" for seconds ("t" for ticks)
+DBOT_TICK_BUFFER_COUNT      = int(os.getenv("DBOT_TICK_BUFFER_COUNT", "150"))    # Rolling tick buffer depth for statistical convergence
 
 # Hurst Exponent (H) Regime Detection: Prevents fading strong persistent trends
 DBOT_USE_HURST_FILTER       = os.getenv("DBOT_USE_HURST_FILTER", "true").lower() == "true"
@@ -183,8 +185,8 @@ DBOT_DAILY_MAX_STAKE_USD     = float(os.getenv("DBOT_DAILY_MAX_STAKE_USD", "50.0
 DBOT_DAILY_STOP_LOSS_USD     = float(os.getenv("DBOT_DAILY_STOP_LOSS_USD", "15.0"))   # Hard daily stop loss ($15.00)
 DBOT_DAILY_TAKE_PROFIT_USD   = float(os.getenv("DBOT_DAILY_TAKE_PROFIT_USD", "25.0")) # Hard daily take profit ($25.00)
 DBOT_INTER_TRADE_DELAY_S    = float(os.getenv("DBOT_INTER_TRADE_DELAY_S", "60.0"))  # 60s cooldown between trades (sniper pacing)
-DBOT_POST_LOSS_COOLDOWN_S   = float(os.getenv("DBOT_POST_LOSS_COOLDOWN_S", "120.0")) # 120s cooling-off pause after any loss
-DBOT_MIN_CONVICTION         = float(os.getenv("DBOT_MIN_CONVICTION", "0.90"))     # Raised to 90% conviction for >=74% win-rate edge
+DBOT_POST_LOSS_COOLDOWN_S   = float(os.getenv("DBOT_POST_LOSS_COOLDOWN_S", "60.0"))   # 60s cooling-off pause after loss (preserves stationary edge without tilt)
+DBOT_MIN_CONVICTION         = float(os.getenv("DBOT_MIN_CONVICTION", "0.85"))     # 85% conviction cutoff for RISE_FALL positive expectancy
 DBOT_VETO_RETRY_DELAY_S     = float(os.getenv("DBOT_VETO_RETRY_DELAY_S", "5.0"))   # Seconds to wait when signal is vetoed before checking next tick setup
 DBOT_HTF_TIMEFRAME_S        = int(os.getenv("DBOT_HTF_TIMEFRAME_S", "60"))        # 60s (M1) HTF trend filter
 DBOT_MACRO_TIMEFRAME_S      = int(os.getenv("DBOT_MACRO_TIMEFRAME_S", "300"))      # 300s (M5) Macro trend filter

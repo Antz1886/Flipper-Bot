@@ -179,6 +179,11 @@ class TestDirectionEngine(unittest.TestCase):
 
 class TestDBotEngine(unittest.TestCase):
     def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.mock_csv_path = os.path.join(self.tmp_dir.name, "test_trades.csv")
+        self.csv_patcher = patch("config.TRADE_LOG_CSV", self.mock_csv_path)
+        self.mock_csv = self.csv_patcher.start()
+
         self.conn_patcher = patch.object(DBotEngine, "_ensure_connection", new_callable=AsyncMock)
         self.mock_ensure_conn = self.conn_patcher.start()
         self.sleep_patcher = patch("asyncio.sleep", new_callable=AsyncMock)
@@ -209,6 +214,8 @@ class TestDBotEngine(unittest.TestCase):
     def tearDown(self):
         self.conn_patcher.stop()
         self.sleep_patcher.stop()
+        self.csv_patcher.stop()
+        self.tmp_dir.cleanup()
 
     def test_initialization(self):
         self.assertEqual(self.engine.symbol, "1HZ100V")

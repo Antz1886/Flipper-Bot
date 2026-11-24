@@ -54,7 +54,7 @@ class DBotEngine:
         daily_max_stake_usd: float = getattr(config, "DBOT_DAILY_MAX_STAKE_USD", 0.0),
         daily_stop_loss_usd: float = getattr(config, "DBOT_DAILY_STOP_LOSS_USD", 0.0),
         daily_take_profit_usd: float = getattr(config, "DBOT_DAILY_TAKE_PROFIT_USD", 0.0),
-        contract_category: str = getattr(config, "DBOT_CONTRACT_CATEGORY", "HIGHER_LOWER"),
+        contract_category: str = getattr(config, "DBOT_CONTRACT_CATEGORY", "RISE_FALL"),
         barrier_offset_atr: float = getattr(config, "DBOT_BARRIER_OFFSET_ATR", 1.5),
         adaptive_duration: bool = getattr(config, "DBOT_ADAPTIVE_DURATION", True),
         htf_duration: int = getattr(config, "DBOT_HTF_DURATION", 30),
@@ -225,7 +225,7 @@ class DBotEngine:
         log.info(f"   Asset Symbol        : {self.symbol}")
         log.info(f"   Direction Mode      : {self.direction_mode} (Dynamic Tick Momentum + HTF M1 Filter)")
         log.info(f"   Default Contract    : {self.contract_type} ({'Fall' if self.contract_type == 'PUT' else 'Rise'})")
-        log.info(f"   Contract Category   : {self.contract_category} ({'High Win-Rate Barrier Offset (>=74%)' if self.contract_category == 'HIGHER_LOWER' else 'Standard Binary (Rise/Fall)'})")
+        log.info(f"   Contract Category   : {self.contract_category} ({'High Win-Rate Barrier Offset (>=74%)' if self.contract_category == 'HIGHER_LOWER' else 'Standard Binary (Rise/Fall: ~95% payout, P_be=51.3%)'})")
         if self.contract_category == "HIGHER_LOWER":
             log.info(f"   Barrier Offset ATR  : {self.barrier_offset_atr:.1f}x ATR (Statistical Clearance Buffer)")
         log.info(f"   Duration            : {self.duration} {self.duration_unit} (ticks/seconds)")

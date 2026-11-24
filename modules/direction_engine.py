@@ -120,9 +120,10 @@ def _calculate_bollinger_bands(
     return upper, mean, lower
 
 
-def _calculate_hurst_exponent(prices: list[float], max_lag: int = 32) -> float:
+def _calculate_hurst_exponent(prices: list[float], max_lag: int = 64) -> float:
     """
     Calculate Hurst Exponent (H) over rolling tick price series using Rescaled Range (R/S) analysis.
+    Uses multi-lag linear regression over geometrically spaced lags for statistical stability:
     - H < 0.48: Mean-reverting regime (reversal/fade setups have statistical edge).
     - 0.48 <= H <= 0.52: Geometric Brownian motion / random walk (no directional edge).
     - H > 0.52: Persistent / trending regime (only continuation setups have edge; fading is banned).
@@ -130,7 +131,11 @@ def _calculate_hurst_exponent(prices: list[float], max_lag: int = 32) -> float:
     if len(prices) < 16:
         return 0.50
 
-    lags = [8, 16, min(max_lag, len(prices))]
+    available_max = min(max_lag, len(prices) // 2) if len(prices) >= 20 else len(prices)
+    candidate_lags = [8, 12, 16, 24, 32, 48, 64]
+    lags = [lag for lag in candidate_lags if lag <= available_max]
+    if len(lags) < 2:
+        lags = [min(8, len(prices)), min(16, len(prices))]
     lags = sorted(list(set(lags)))
 
     log_lags = []
@@ -170,9 +175,12 @@ def _calculate_hurst_exponent(prices: list[float], max_lag: int = 32) -> float:
     return max(0.05, min(0.95, h))
 
 
-async def fetch_recent_ticks(symbol: str, count: int = 50) -> list[float]:
+async def fetch_recent_ticks(symbol: str, count: int | None = None) -> list[float]:
     """Fetch recent tick price sequence directly from Deriv WebSocket with retries and stale watchdog."""
     global _last_seen_ticks, _stale_ticks_count, _last_tick_fetch_time
+
+    if count is None:
+        count = getattr(config, "DBOT_TICK_BUFFER_COUNT", 150)
 
     api = connector.get_api()
     if not api or not api.is_active or not api.authorized:
@@ -353,14 +361,21 @@ def evaluate_tick_bias(
             )
 
     # 4B. Hurst Exponent Regime Filter (Trend Persistence vs Mean-Reversion vs Random Walk)
-    hurst = _calculate_hurst_exponent(prices, max_lag=16) if getattr(config, "DBOT_USE_HURST_FILTER", True) else 0.50
+    hurst = _calculate_hurst_exponent(prices, max_lag=64) if getattr(config, "DBOT_USE_HURST_FILTER", True) else 0.50
     h_trend_thresh = getattr(config, "DBOT_HURST_TREND_THRESHOLD", 0.52)
     h_mean_rev_thresh = getattr(config, "DBOT_HURST_MEAN_REV_THRESHOLD", 0.48)
     is_persistent_trend = hurst > h_trend_thresh
     is_mean_reverting = hurst < h_mean_rev_thresh
+    direction_bias = getattr(config, "DBOT_DIRECTION_BIAS", "PUT_PREFERRED").upper()
 
     # 5. Macro Trend Gating (Dual HTF / M1 EMA Alignment) with Structural Pullback Requirements
     if htf_trend == "BULLISH":
+        if direction_bias == "PUT_ONLY":
+            return (
+                preferred_default,
+                0.40,
+                "Bullish HTF setup suppressed by DBOT_DIRECTION_BIAS=PUT_ONLY mandate",
+            )
         # In a bullish HTF trend: ONLY allow CALL options (ban counter-trend PUTs)
         align_desc = "Dual HTF (M5+M1) Consensus" if dual_htf_aligned else "Bullish HTF (M1)"
         if tick_rsi > 68.0 or z_score > 1.8:
@@ -374,6 +389,12 @@ def evaluate_tick_bias(
                 "CALL",
                 0.45,
                 f"{align_desc} dip collapsing with runaway downward momentum (RSI {tick_rsi:.1f}, Z {z_score:+.2f}). Awaiting exhaustion.",
+            )
+        if direction_bias == "PUT_PREFERRED" and not dual_htf_aligned:
+            return (
+                "CALL",
+                0.75,
+                f"{align_desc} bias requires Dual HTF (M5+M1) alignment under PUT_PREFERRED mandate (RSI {tick_rsi:.1f}, Z {z_score:+.2f})",
             )
 
         # Persistent Trend Continuation: When H > threshold and momentum is in bullish half (50-65)
@@ -467,7 +488,15 @@ def evaluate_tick_bias(
             f"Overbought confirmed statistical reversal (Z {z_score:+.2f} >= 2.0, RSI {tick_rsi:.1f}, H {hurst:.2f}, tick reversal confirmed)",
         )
     elif not is_persistent_trend and (z_score <= -2.0 or (current_price <= lower_bb and z_score <= -1.8)) and tick_rsi <= 32.0 and last_tick_up and down_ticks >= 1:
+        if direction_bias == "PUT_ONLY":
+            return (
+                "PUT",
+                0.40,
+                "Oversold CALL bounce vetoed by DBOT_DIRECTION_BIAS=PUT_ONLY mandate",
+            )
         conv = 0.92 if is_mean_reverting else 0.86
+        if direction_bias == "PUT_PREFERRED" and er < 0.45:
+            conv = 0.75
         return (
             "CALL",
             conv,
@@ -497,13 +526,23 @@ def evaluate_tick_bias(
         conviction = 0.80
         rationale = f"Bearish impulse continuation (EMA5 < EMA15, {down_ticks}/3 down ticks, ER {er:.2f} >= {er_threshold})"
     elif is_bullish_exhaustion:
-        direction = "CALL"
-        conviction = 0.86
-        rationale = f"Bullish micro-trend (EMA5 {ema_fast:.2f} > EMA15 {ema_slow:.2f}) with exhaustion pullback ({down_ticks} down ticks + up reversal)"
+        if direction_bias == "PUT_ONLY":
+            direction = "PUT"
+            conviction = 0.40
+            rationale = "Bullish exhaustion CALL vetoed by DBOT_DIRECTION_BIAS=PUT_ONLY mandate"
+        else:
+            direction = "CALL"
+            conviction = 0.86 if (dual_htf_aligned or direction_bias != "PUT_PREFERRED") else 0.75
+            rationale = f"Bullish micro-trend (EMA5 {ema_fast:.2f} > EMA15 {ema_slow:.2f}) with exhaustion pullback ({down_ticks} down ticks + up reversal)"
     elif is_bullish_impulse:
-        direction = "CALL"
-        conviction = 0.80
-        rationale = f"Bullish impulse continuation (EMA5 > EMA15, {up_ticks}/3 up ticks, ER {er:.2f} >= {er_threshold})"
+        if direction_bias == "PUT_ONLY":
+            direction = "PUT"
+            conviction = 0.40
+            rationale = "Bullish impulse CALL vetoed by DBOT_DIRECTION_BIAS=PUT_ONLY mandate"
+        else:
+            direction = "CALL"
+            conviction = 0.80 if (dual_htf_aligned or direction_bias != "PUT_PREFERRED") else 0.70
+            rationale = f"Bullish impulse continuation (EMA5 > EMA15, {up_ticks}/3 up ticks, ER {er:.2f} >= {er_threshold})"
     elif tick_rsi < 30.0:
         direction = "CALL"
         conviction = 0.50
@@ -555,7 +594,8 @@ async def determine_contract_direction(
     if mode == "CALL":
         return "CALL", 1.0, "Static user configuration: CALL (Rise)"
 
-    ticks = await fetch_recent_ticks(symbol, count=50)
+    tick_buffer_depth = getattr(config, "DBOT_TICK_BUFFER_COUNT", 150)
+    ticks = await fetch_recent_ticks(symbol, count=tick_buffer_depth)
     if not ticks:
         return preferred_default, 0.50, f"Tick feed unavailable; using fallback default {preferred_default}"
 
