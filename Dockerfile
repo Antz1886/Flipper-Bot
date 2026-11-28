@@ -25,9 +25,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application code (TradingAgents is excluded via .dockerignore)
 COPY . .
 
-# Clone and install TradingAgents cleanly
+# Clone and install TradingAgents cleanly (pinned to Python release branch 0.7.x)
 RUN rm -rf /app/TradingAgents && \
-    git clone --depth 1 https://github.com/TauricResearch/TradingAgents.git /app/TradingAgents && \
+    git clone --depth 1 --branch 0.7.x https://github.com/TauricResearch/TradingAgents.git /app/TradingAgents && \
     pip install --no-cache-dir -e /app/TradingAgents
 
 # Create data, logs, and models directories
