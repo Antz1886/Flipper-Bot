@@ -44,6 +44,7 @@ class DBotEngine:
         stop_loss_usd: float = getattr(config, "DBOT_STOP_LOSS_USD", 30.0),
         inter_trade_delay: float = getattr(config, "DBOT_INTER_TRADE_DELAY_S", 45.0),
         post_loss_cooldown: float = getattr(config, "DBOT_POST_LOSS_COOLDOWN_S", 60.0),
+        streak_cooldown: float = getattr(config, "DBOT_STREAK_COOLDOWN_S", 900.0),
         min_conviction: float = getattr(config, "DBOT_MIN_CONVICTION", 0.82),
         conviction_high_stake: float = getattr(config, "DBOT_CONVICTION_HIGH_STAKE", 3.0),
         conviction_threshold_high: float = getattr(config, "DBOT_CONVICTION_THRESHOLD_HIGH", 0.90),
@@ -81,6 +82,7 @@ class DBotEngine:
         self.stop_loss_usd = float(stop_loss_usd)
         self.inter_trade_delay = float(inter_trade_delay)
         self.post_loss_cooldown = float(post_loss_cooldown)
+        self.streak_cooldown = float(streak_cooldown)
         self.min_conviction = float(min_conviction)
         self.persist_session = persist_session
         self.use_streaming = use_streaming
@@ -240,7 +242,7 @@ class DBotEngine:
             log.info(f"   Martingale Ratio    : {self.martingale_multiplier:.1f}x (on loss)")
         log.info(f"   Max Stake Cap       : ${self.max_stake:.2f} USD")
         log.info(f"   Min Conviction Gate : {self.min_conviction*100:.0f}%")
-        log.info(f"   Max Loss Streak     : {self.max_loss_streak} (Action: {self.action_on_max_loss})")
+        log.info(f"   Max Loss Streak     : {self.max_loss_streak} (Action: {self.action_on_max_loss}, Regime Cooldown: {self.streak_cooldown:.0f}s)")
         log.info(f"   Cycle Take Profit   : +${self.take_profit_usd:.2f} USD")
         log.info(f"   Cycle Stop Loss     : -${self.stop_loss_usd:.2f} USD")
         if self.enforce_daily_limits:
@@ -581,13 +583,33 @@ class DBotEngine:
                 self._save_current_state(status="MAX_STREAK_HALT")
                 return False
             else:
-                log.warning(
-                    f"⚠️ [STREAK RECOVERY] Max consecutive loss streak of {self.max_loss_streak} reached. "
-                    f"Resetting stake to base stake (${self.base_stake:.2f})."
-                )
-                self.current_stake = self.base_stake
-                self.consecutive_losses = 0
-                self._save_current_state(status="RUNNING")
+                if self.streak_cooldown > 0:
+                    mins = self.streak_cooldown / 60.0
+                    log.warning("=" * 80)
+                    log.warning(
+                        f"🧊 [STREAK CIRCUIT BREAKER] {self.consecutive_losses} consecutive losses reached "
+                        f"(limit: {self.max_loss_streak}). Pausing trading for {self.streak_cooldown:.0f}s ({mins:.1f}m) "
+                        f"to allow whipsaw/chop regime to clear before resetting to base stake (${self.base_stake:.2f})..."
+                    )
+                    log.warning("=" * 80)
+                    self._save_current_state(status="STREAK_COOLDOWN")
+                    await asyncio.sleep(self.streak_cooldown)
+                    self.current_stake = self.base_stake
+                    self.consecutive_losses = 0
+                    self._save_current_state(status="RUNNING")
+                    log.info(
+                        f"▶️ [STREAK COOLDOWN COMPLETE] Regime pause finished. "
+                        f"Reset stake to ${self.base_stake:.2f} and streak to 0. Re-evaluating fresh market structure..."
+                    )
+                    return True
+                else:
+                    log.warning(
+                        f"⚠️ [STREAK RECOVERY] Max consecutive loss streak of {self.max_loss_streak} reached. "
+                        f"Resetting stake to base stake (${self.base_stake:.2f})."
+                    )
+                    self.current_stake = self.base_stake
+                    self.consecutive_losses = 0
+                    self._save_current_state(status="RUNNING")
 
         # Dynamic Direction Determination
         chosen_dir, conviction, rationale = await determine_contract_direction(
@@ -816,8 +838,13 @@ class DBotEngine:
             exit_tick=exit_tick,
         )
 
-        # Sniper Post-Loss Cooldown: Halt immediately after loss to let toxic regime clear
-        if (status != "won" and profit <= 0) and self.post_loss_cooldown > 0:
+        # Sniper Post-Loss Cooldown: Halt immediately after single loss to let toxic regime clear
+        # (Skip if max_loss_streak was just reached; Circuit Breaker 3 will enforce streak_cooldown/halt)
+        if (
+            (status != "won" and profit <= 0)
+            and self.post_loss_cooldown > 0
+            and self.consecutive_losses < self.max_loss_streak
+        ):
             log.info(
                 f"⏳ [SNIPER POST-LOSS COOLDOWN] Cooling off for {self.post_loss_cooldown:.0f}s to allow toxic microstructure regime to clear..."
             )

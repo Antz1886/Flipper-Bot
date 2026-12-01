@@ -619,6 +619,78 @@ class TestDBotEngine(unittest.TestCase):
         self.assertIsNotNone(call_kwargs.get("barrier"))
         self.assertTrue(call_kwargs.get("barrier").startswith("+"))
 
+    @patch("modules.dbot_engine.DBotEngine.get_proposal", new_callable=AsyncMock)
+    def test_streak_circuit_breaker_cooldown_pause(self, mock_prop):
+        """Validates that hitting max_loss_streak under FLAT/RESET pauses for streak_cooldown (15m) without trading."""
+        flat_engine = DBotEngine(
+            staking_strategy="FLAT",
+            base_stake=2.0,
+            max_loss_streak=3,
+            action_on_max_loss="RESET",
+            streak_cooldown=900.0,
+            direction_mode="PUT",
+            persist_session=False,
+            use_streaming=False,
+            continuous_mode=True,
+            enforce_daily_limits=False,
+        )
+        flat_engine.consecutive_losses = 3
+        self.mock_sleep.reset_mock()
+
+        should_continue = asyncio.run(flat_engine.execute_trade_cycle())
+        self.assertTrue(should_continue)
+        self.mock_sleep.assert_called_once_with(900.0)
+        mock_prop.assert_not_called()
+        self.assertEqual(flat_engine.consecutive_losses, 0)
+        self.assertEqual(flat_engine.current_stake, 2.0)
+        self.assertEqual(flat_engine.session_status, "RUNNING")
+
+    @patch("modules.dbot_engine.DBotEngine.refresh_balance", new_callable=AsyncMock)
+    @patch("modules.dbot_engine.DBotEngine.get_proposal", new_callable=AsyncMock)
+    @patch("modules.dbot_engine.DBotEngine.buy_contract", new_callable=AsyncMock)
+    @patch("modules.dbot_engine.DBotEngine.wait_for_settlement", new_callable=AsyncMock)
+    def test_post_loss_cooldown_skipped_on_max_streak_trigger(self, mock_settle, mock_buy, mock_prop, mock_bal):
+        """Validates single-loss cooldown runs for losses < max_loss_streak, and defers to streak_cooldown when limit hit."""
+        mock_bal.return_value = 1000.0
+        mock_prop.return_value = {"id": "prop-s", "ask_price": 2.0, "payout": 3.76}
+        mock_buy.return_value = {"contract_id": 5001, "buy_price": 2.0}
+        mock_settle.return_value = {"status": "lost", "profit": -2.0, "entry_spot": 100.0, "exit_tick": 101.0}
+
+        flat_engine = DBotEngine(
+            staking_strategy="FLAT",
+            base_stake=2.0,
+            max_loss_streak=3,
+            action_on_max_loss="RESET",
+            post_loss_cooldown=60.0,
+            streak_cooldown=900.0,
+            direction_mode="PUT",
+            min_conviction=0.50,
+            persist_session=False,
+            use_streaming=False,
+            continuous_mode=True,
+            enforce_daily_limits=False,
+        )
+
+        # Loss #1 -> consecutive_losses becomes 1 (< 3), should trigger 60s post_loss_cooldown
+        self.mock_sleep.reset_mock()
+        asyncio.run(flat_engine.execute_trade_cycle())
+        self.assertEqual(flat_engine.consecutive_losses, 1)
+        self.mock_sleep.assert_any_call(60.0)
+
+        # Jump to 2 consecutive losses; Loss #3 pushes consecutive_losses to 3 (== max_loss_streak)
+        # Should skip 60s post_loss_cooldown so Circuit Breaker 3 immediately applies 900s streak cooldown next cycle
+        flat_engine.consecutive_losses = 2
+        self.mock_sleep.reset_mock()
+        asyncio.run(flat_engine.execute_trade_cycle())
+        self.assertEqual(flat_engine.consecutive_losses, 3)
+        self.mock_sleep.assert_not_called()
+
+        # Next cycle enters Circuit Breaker 3 -> sleeps 900s and resets streak
+        self.mock_sleep.reset_mock()
+        asyncio.run(flat_engine.execute_trade_cycle())
+        self.mock_sleep.assert_called_once_with(900.0)
+        self.assertEqual(flat_engine.consecutive_losses, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
