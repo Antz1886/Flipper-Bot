@@ -120,46 +120,79 @@ def _calculate_bollinger_bands(
     return upper, mean, lower
 
 
+def _expected_rs_white_noise(n: int) -> float:
+    """Anis-Lloyd (1976) expected E[R/S] for i.i.d. Gaussian white noise of length n."""
+    if n <= 1:
+        return 1.0
+    if n <= 340:
+        coeff = math.gamma((n - 1) / 2.0) / (math.sqrt(math.pi) * math.gamma(n / 2.0))
+    else:
+        coeff = 1.0 / math.sqrt(n * math.pi / 2.0)
+    return coeff * sum(math.sqrt((n - r) / r) for r in range(1, n))
+
+
 def _calculate_hurst_exponent(prices: list[float], max_lag: int = 64) -> float:
     """
-    Calculate Hurst Exponent (H) over rolling tick price series using Rescaled Range (R/S) analysis.
-    Uses multi-lag linear regression over geometrically spaced lags for statistical stability:
+    Calculate Hurst Exponent (H) over rolling tick returns using multi-lag Rescaled Range (R/S)
+    analysis with non-overlapping chunk averaging and Anis-Lloyd finite-sample bias correction:
     - H < 0.48: Mean-reverting regime (reversal/fade setups have statistical edge).
     - 0.48 <= H <= 0.52: Geometric Brownian motion / random walk (no directional edge).
     - H > 0.52: Persistent / trending regime (only continuation setups have edge; fading is banned).
     """
-    if len(prices) < 16:
+    if len(prices) < 17:
         return 0.50
 
-    available_max = min(max_lag, len(prices) // 2) if len(prices) >= 20 else len(prices)
+    # R/S analysis MUST be computed on stationary increments (returns), not integrated price levels
+    returns = [prices[i] - prices[i - 1] for i in range(1, len(prices))]
+    n_total = len(returns)
+
+    mean_all = sum(returns) / n_total
+    var_all = sum((x - mean_all) ** 2 for x in returns) / max(n_total - 1, 1)
+    if var_all < 1e-12:
+        # Constant nonzero drift = maximally persistent trend; zero drift = flat
+        return 0.95 if abs(mean_all) > 1e-9 else 0.50
+
     candidate_lags = [8, 12, 16, 24, 32, 48, 64]
-    lags = [lag for lag in candidate_lags if lag <= available_max]
+    lags = [lag for lag in candidate_lags if lag <= min(max_lag, n_total)]
     if len(lags) < 2:
-        lags = [min(8, len(prices)), min(16, len(prices))]
-    lags = sorted(list(set(lags)))
+        lags = sorted(set([min(8, n_total), n_total]))
 
     log_lags = []
     log_rs = []
     for lag in lags:
-        sub = prices[-lag:]
-        n = len(sub)
-        mean_s = sum(sub) / n
-        var_s = sum((x - mean_s) ** 2 for x in sub) / max(n - 1, 1)
-        std_s = math.sqrt(var_s)
-        if std_s < 1e-6:
-            rs = 1.0
-        else:
-            # Cumulative deviations from mean
-            devs = [x - mean_s for x in sub]
+        n_chunks = n_total // lag
+        if n_chunks < 1:
+            continue
+        rs_vals = []
+        for k in range(n_chunks):
+            # Slice from the end so the most recent ticks are always included
+            end = n_total - (k * lag)
+            start = end - lag
+            sub = returns[start:end]
+            mean_s = sum(sub) / lag
+            var_s = sum((x - mean_s) ** 2 for x in sub) / max(lag - 1, 1)
+            std_s = math.sqrt(var_s)
+            if std_s < 1e-9:
+                continue
             c = 0.0
-            cum = []
-            for d in devs:
-                c += d
-                cum.append(c)
-            r = max(cum) - min(cum)
-            rs = r / std_s
+            c_min = 0.0
+            c_max = 0.0
+            for x in sub:
+                c += (x - mean_s)
+                if c < c_min:
+                    c_min = c
+                if c > c_max:
+                    c_max = c
+            rs_vals.append((c_max - c_min) / std_s)
+
+        if not rs_vals:
+            continue
+        avg_rs = sum(rs_vals) / len(rs_vals)
+        exp_rs = _expected_rs_white_noise(lag)
+        # Anis-Lloyd bias-corrected log(R/S): centers pure random walk at H = 0.50
+        adj_log_rs = math.log(max(avg_rs, 1e-6)) - math.log(max(exp_rs, 1e-6)) + 0.5 * math.log(float(lag))
         log_lags.append(math.log(float(lag)))
-        log_rs.append(math.log(max(rs, 1e-6)))
+        log_rs.append(adj_log_rs)
 
     if len(log_lags) < 2:
         return 0.50
@@ -293,6 +326,17 @@ def evaluate_htf_trend(candles: list[dict]) -> Tuple[str, float, float]:
         return "NEUTRAL", ema21, ema50
 
 
+def _apply_streak_dampening(
+    direction: str, conviction: float, rationale: str, consecutive_losses: int
+) -> Tuple[str, float, str]:
+    """Progressively dampen conviction across ALL signal paths following consecutive losses."""
+    if consecutive_losses >= 1 and conviction > 0.45:
+        required_boost = 0.04 * consecutive_losses
+        conviction = max(0.40, round(conviction - required_boost, 4))
+        rationale += f" [STREAK DAMPENED: {consecutive_losses}L (-{required_boost*100:.0f}% penalty)]"
+    return direction, conviction, rationale
+
+
 def evaluate_tick_bias(
     prices: list[float],
     consecutive_losses: int = 0,
@@ -308,7 +352,7 @@ def evaluate_tick_bias(
       3. Kaufman Efficiency Ratio (ER) regime classifier (Trend vs Random Walk).
       4. Regime 1 (HTF Trend): Pullback into structural discount/premium + reversal tick confirmation.
       5. Regime 2 (HTF Neutral): Statistical Extreme Fade (Z >= 1.8 / Z <= -1.8 + reversal confirmation).
-      6. Streak Mitigation: Progressively raises conviction hurdle following losses.
+      6. Streak Mitigation: Progressively raises conviction hurdle following losses across all regimes.
     Returns:
       (direction: 'PUT'|'CALL', conviction: 0.0-1.0, rationale: str)
     """
@@ -331,12 +375,6 @@ def evaluate_tick_bias(
     last_tick_up = (prices[-1] > prices[-2]) if len(prices) >= 2 else False
     last_tick_down = (prices[-1] < prices[-2]) if len(prices) >= 2 else False
 
-    window_ticks = prices[-15:] if len(prices) >= 15 else prices
-    min_window = min(window_ticks)
-    max_window = max(window_ticks)
-    is_higher_low = current_price > min_window and (current_price - min_window) > 0.10 * (max_window - min_window + 1e-6)
-    is_lower_high = current_price < max_window and (max_window - current_price) > 0.10 * (max_window - min_window + 1e-6)
-
     # If RSI not explicitly provided, calculate from price sequence
     if tick_rsi == 50.0 and len(prices) >= 15:
         tick_rsi = _calculate_rsi(prices, period=14)
@@ -344,7 +382,7 @@ def evaluate_tick_bias(
     # 3. Statistical Normalization: Z-Score & Bollinger Bands
     z_score, mean_p, std_p = _calculate_zscore(prices, period=getattr(config, "DBOT_ZSCORE_PERIOD", 20))
     er = _calculate_efficiency_ratio(prices, period=15)
-    er_threshold = getattr(config, "DBOT_ER_TREND_THRESHOLD", 0.35)
+    er_threshold = getattr(config, "DBOT_ER_TREND_THRESHOLD", 0.42)
     upper_bb, mid_bb, lower_bb = _calculate_bollinger_bands(prices, period=20, num_std=1.8)
 
     # 4. Volatility Regime / Chop Filter (ATR Squeeze Protection)
@@ -384,44 +422,47 @@ def evaluate_tick_bias(
                 0.45,
                 f"{align_desc}, but overextended (RSI {tick_rsi:.1f}, Z {z_score:+.2f}). Waiting for dip.",
             )
-        if tick_rsi < 30.0 or z_score < -1.35:
+        if tick_rsi < 35.0 or z_score < -1.35:
             return (
                 "CALL",
                 0.45,
                 f"{align_desc} dip collapsing with runaway downward momentum (RSI {tick_rsi:.1f}, Z {z_score:+.2f}). Awaiting exhaustion.",
             )
         if direction_bias == "PUT_PREFERRED" and not dual_htf_aligned:
-            return (
+            return _apply_streak_dampening(
                 "CALL",
                 0.75,
                 f"{align_desc} bias requires Dual HTF (M5+M1) alignment under PUT_PREFERRED mandate (RSI {tick_rsi:.1f}, Z {z_score:+.2f})",
+                consecutive_losses,
             )
 
         # Persistent Trend Continuation: When H > threshold and momentum is in bullish half (50-65)
-        if is_persistent_trend and is_uptrend and last_tick_up and er >= 0.38 and 50.0 <= tick_rsi <= 65.0:
+        if is_persistent_trend and is_uptrend and last_tick_up and er >= er_threshold and 50.0 <= tick_rsi <= 65.0:
             conv = 0.94 if dual_htf_aligned else 0.88
-            return (
+            return _apply_streak_dampening(
                 "CALL",
                 conv,
                 f"{align_desc} persistent impulse continuation (H {hurst:.2f} > {h_trend_thresh}, ER {er:.2f}, EMA5 > EMA15)",
+                consecutive_losses,
             )
 
         # High-conviction structural pullback: Discount + Confirmed tick bounce + Directional efficiency
-        is_discount = (-1.35 <= z_score <= -0.4) or (32.0 <= tick_rsi <= 52.0) or (current_price <= lower_bb and z_score >= -1.35)
+        is_discount = (-1.35 <= z_score <= -0.4) or (35.0 <= tick_rsi <= 52.0) or (current_price <= lower_bb and z_score >= -1.35)
         is_reversal_confirmed = last_tick_up and (down_ticks >= 1)
         if is_discount and is_reversal_confirmed and er >= er_threshold:
-            # If persistent trend, require confirmed bounce to avoid catching falling knife
             conv = 0.94 if dual_htf_aligned else 0.86
-            return (
+            return _apply_streak_dampening(
                 "CALL",
                 conv,
                 f"{align_desc} + Deep dip structural entry (Z {z_score:+.2f}, RSI {tick_rsi:.1f}, up-reversal confirmed)",
+                consecutive_losses,
             )
         elif dual_htf_aligned and is_uptrend and last_tick_up and er >= 0.45 and 45.0 <= tick_rsi <= 58.0:
-            return (
+            return _apply_streak_dampening(
                 "CALL",
                 0.90,
                 f"{align_desc} continuation (ER {er:.2f}, EMA5 > EMA15, RSI {tick_rsi:.1f})",
+                consecutive_losses,
             )
         else:
             return (
@@ -439,7 +480,7 @@ def evaluate_tick_bias(
                 0.45,
                 f"{align_desc}, but oversold (RSI {tick_rsi:.1f}, Z {z_score:+.2f}). Waiting for bounce.",
             )
-        if tick_rsi > 70.0 or z_score > 1.35:
+        if tick_rsi > 65.0 or z_score > 1.35:
             return (
                 "PUT",
                 0.45,
@@ -447,29 +488,32 @@ def evaluate_tick_bias(
             )
 
         # Persistent Trend Continuation: When H > threshold and momentum is in bearish half (35-50)
-        if is_persistent_trend and is_downtrend and last_tick_down and er >= 0.38 and 35.0 <= tick_rsi <= 50.0:
+        if is_persistent_trend and is_downtrend and last_tick_down and er >= er_threshold and 35.0 <= tick_rsi <= 50.0:
             conv = 0.94 if dual_htf_aligned else 0.88
-            return (
+            return _apply_streak_dampening(
                 "PUT",
                 conv,
                 f"{align_desc} persistent impulse continuation (H {hurst:.2f} > {h_trend_thresh}, ER {er:.2f}, EMA5 < EMA15)",
+                consecutive_losses,
             )
 
         # High-conviction structural bounce fade: Premium + Confirmed tick rejection + Directional efficiency
-        is_premium = (0.4 <= z_score <= 1.35) or (48.0 <= tick_rsi <= 68.0) or (current_price >= upper_bb and z_score <= 1.35)
+        is_premium = (0.4 <= z_score <= 1.35) or (48.0 <= tick_rsi <= 65.0) or (current_price >= upper_bb and z_score <= 1.35)
         is_reversal_confirmed = last_tick_down and (up_ticks >= 1)
         if is_premium and is_reversal_confirmed and er >= er_threshold:
             conv = 0.94 if dual_htf_aligned else 0.86
-            return (
+            return _apply_streak_dampening(
                 "PUT",
                 conv,
                 f"{align_desc} + Bounce fade structural entry (Z {z_score:+.2f}, RSI {tick_rsi:.1f}, down-reversal confirmed)",
+                consecutive_losses,
             )
         elif dual_htf_aligned and is_downtrend and last_tick_down and er >= 0.45 and 42.0 <= tick_rsi <= 55.0:
-            return (
+            return _apply_streak_dampening(
                 "PUT",
                 0.90,
                 f"{align_desc} continuation (ER {er:.2f}, EMA5 < EMA15, RSI {tick_rsi:.1f})",
+                consecutive_losses,
             )
         else:
             return (
@@ -482,10 +526,11 @@ def evaluate_tick_bias(
     # In neutral mode, require mean-reversion regime or strong statistical extreme with reversal confirmation
     if not is_persistent_trend and (z_score >= 2.0 or (current_price >= upper_bb and z_score >= 1.8)) and tick_rsi >= 68.0 and last_tick_down and up_ticks >= 1:
         conv = 0.92 if is_mean_reverting else 0.86
-        return (
+        return _apply_streak_dampening(
             "PUT",
             conv,
             f"Overbought confirmed statistical reversal (Z {z_score:+.2f} >= 2.0, RSI {tick_rsi:.1f}, H {hurst:.2f}, tick reversal confirmed)",
+            consecutive_losses,
         )
     elif not is_persistent_trend and (z_score <= -2.0 or (current_price <= lower_bb and z_score <= -1.8)) and tick_rsi <= 32.0 and last_tick_up and down_ticks >= 1:
         if direction_bias == "PUT_ONLY":
@@ -497,10 +542,11 @@ def evaluate_tick_bias(
         conv = 0.92 if is_mean_reverting else 0.86
         if direction_bias == "PUT_PREFERRED" and er < 0.45:
             conv = 0.75
-        return (
+        return _apply_streak_dampening(
             "CALL",
             conv,
             f"Oversold confirmed statistical reversal (Z {z_score:+.2f} <= -2.0, RSI {tick_rsi:.1f}, H {hurst:.2f}, tick reversal confirmed)",
+            consecutive_losses,
         )
 
     # If regime is Brownian noise with low efficiency, sit out
@@ -511,7 +557,7 @@ def evaluate_tick_bias(
             f"Brownian Random Walk noise (H {hurst:.2f}, ER {er:.2f}); sitting out (no statistical edge)",
         )
 
-    # 6B. Exhaustion Pullbacks & Impulses in Micro-Trend
+    # 6B. Exhaustion Pullbacks & Impulses in Micro-Trend (Sub-threshold in Neutral/Conflicting HTF)
     is_bearish_exhaustion = is_downtrend and up_ticks >= 2 and last_tick_down
     is_bearish_impulse = is_downtrend and down_ticks >= 2 and er >= er_threshold
     is_bullish_exhaustion = is_uptrend and down_ticks >= 2 and last_tick_up
@@ -519,7 +565,8 @@ def evaluate_tick_bias(
 
     if is_bearish_exhaustion:
         direction = "PUT"
-        conviction = 0.86
+        # Capped below 85% conviction gate in Neutral/Conflicting HTF to prevent unfiltered 15s PUT noise leaks
+        conviction = 0.75
         rationale = f"Bearish micro-trend (EMA5 {ema_fast:.2f} < EMA15 {ema_slow:.2f}) with exhaustion pullback ({up_ticks} up ticks + down reversal)"
     elif is_bearish_impulse:
         direction = "PUT"
@@ -532,7 +579,7 @@ def evaluate_tick_bias(
             rationale = "Bullish exhaustion CALL vetoed by DBOT_DIRECTION_BIAS=PUT_ONLY mandate"
         else:
             direction = "CALL"
-            conviction = 0.86 if (dual_htf_aligned or direction_bias != "PUT_PREFERRED") else 0.75
+            conviction = 0.75
             rationale = f"Bullish micro-trend (EMA5 {ema_fast:.2f} > EMA15 {ema_slow:.2f}) with exhaustion pullback ({down_ticks} down ticks + up reversal)"
     elif is_bullish_impulse:
         if direction_bias == "PUT_ONLY":
@@ -564,14 +611,7 @@ def evaluate_tick_bias(
         conviction = 0.30
         rationale = f"Compression/Range-bound noise (RSI {tick_rsi:.1f}, ER {er:.2f}); sitting out (no trend edge)"
 
-    # Streak Mitigation: Require higher conviction if in a loss streak
-    if consecutive_losses >= 1:
-        required_boost = 0.04 * consecutive_losses
-        conviction = max(0.40, conviction - required_boost)
-        if conviction < 0.75:
-            rationale += f" [STREAK DAMPENED: {consecutive_losses}L (-{required_boost*100:.0f}% penalty)]"
-
-    return direction, conviction, rationale
+    return _apply_streak_dampening(direction, conviction, rationale, consecutive_losses)
 
 
 async def determine_contract_direction(

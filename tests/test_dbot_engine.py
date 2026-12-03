@@ -176,6 +176,63 @@ class TestDirectionEngine(unittest.TestCase):
         self.assertGreaterEqual(conv_res, 0.86)
         self.assertIn("Bounce fade structural entry", rationale)
 
+    def test_hurst_random_walk_not_inflated_to_persistent(self):
+        """Regression test (Bug 1): Return-based Anis-Lloyd Hurst centers pure random walks near 0.50, not ~0.93."""
+        import random
+        rng = random.Random(123)
+        hs = []
+        for _ in range(50):
+            p = [2000.0]
+            for _ in range(149):
+                p.append(p[-1] + rng.gauss(0, 0.3))
+            hs.append(_calculate_hurst_exponent(p, max_lag=64))
+        mean_h = sum(hs) / len(hs)
+        self.assertGreater(mean_h, 0.40)
+        self.assertLess(mean_h, 0.60)
+        pct_persistent = sum(1 for h in hs if h > 0.52) / len(hs)
+        self.assertLess(pct_persistent, 0.70)
+
+    def test_neutral_htf_bearish_exhaustion_capped_below_gate(self):
+        """Regression test (Bug 3): Unfiltered neutral-HTF bearish micro-exhaustion must stay below 85% conviction."""
+        # Downtrend followed by 2 up ticks + 1 down tick (triggers is_bearish_exhaustion)
+        prices = [2070.0 - (i * 0.25) for i in range(22)] + [2065.0, 2065.2, 2065.05]
+        dir_res, conv_res, rationale = evaluate_tick_bias(
+            prices=prices,
+            htf_trend="NEUTRAL",
+            consecutive_losses=0,
+        )
+        self.assertEqual(dir_res, "PUT")
+        self.assertLess(conv_res, 0.85)
+        self.assertIn("exhaustion pullback", rationale)
+
+    def test_htf_streak_dampening_blocks_single_m1_at_2l(self):
+        """Regression test (Bug 4): HTF entries must apply streak dampening (blocks single-M1 86% -> 78% at 2L)."""
+        prices = [1600.0 - (i * 0.3) for i in range(20)] + [1594.5, 1595.0, 1594.8]
+        dir_res, conv_res, rationale = evaluate_tick_bias(
+            prices=prices,
+            htf_trend="BEARISH",
+            tick_rsi=54.0,
+            dual_htf_aligned=False,
+            consecutive_losses=2,
+        )
+        self.assertEqual(dir_res, "PUT")
+        self.assertAlmostEqual(conv_res, 0.78, places=2)
+        self.assertLess(conv_res, 0.85)
+        self.assertIn("STREAK DAMPENED: 2L (-8% penalty)", rationale)
+
+    def test_bullish_htf_falling_knife_rsi_31_vetoed(self):
+        """Regression test: Bullish HTF dip with RSI 31.5 (near collapsing cliff) must be vetoed."""
+        prices = [2112.0 - (i * 0.1) for i in range(20)] + [2109.8, 2109.5, 2109.7]
+        dir_res, conv_res, rationale = evaluate_tick_bias(
+            prices=prices,
+            htf_trend="BULLISH",
+            tick_rsi=31.5,
+            dual_htf_aligned=True,
+        )
+        self.assertEqual(dir_res, "CALL")
+        self.assertLessEqual(conv_res, 0.45)
+        self.assertIn("dip collapsing with runaway downward momentum", rationale)
+
 
 class TestDBotEngine(unittest.TestCase):
     def setUp(self):
@@ -690,6 +747,70 @@ class TestDBotEngine(unittest.TestCase):
         asyncio.run(flat_engine.execute_trade_cycle())
         self.mock_sleep.assert_called_once_with(900.0)
         self.assertEqual(flat_engine.consecutive_losses, 0)
+
+    @patch("modules.dbot_engine.determine_contract_direction", new_callable=AsyncMock)
+    @patch("modules.dbot_engine.DBotEngine.refresh_balance", new_callable=AsyncMock)
+    def test_run_loop_skips_inter_trade_delay_on_veto(self, mock_bal, mock_dir):
+        """Regression test (Bug 2): Vetoes sleep only veto_delay (5s), NOT 5s + 60s inter_trade_delay."""
+        mock_bal.return_value = 4500.0
+        mock_dir.return_value = ("PUT", 0.55, "Awaiting cleaner bounce")
+
+        engine = DBotEngine(
+            direction_mode="DYNAMIC",
+            min_conviction=0.85,
+            inter_trade_delay=60.0,
+            post_loss_cooldown=60.0,
+            persist_session=False,
+            use_streaming=False,
+            continuous_mode=False,
+            enforce_daily_limits=False,
+        )
+        # Stop after 2 veto cycles
+        call_count = 0
+        orig_cycle = engine.execute_trade_cycle
+
+        async def two_cycles():
+            nonlocal call_count
+            call_count += 1
+            res = await orig_cycle()
+            if call_count >= 2:
+                engine.is_running = False
+            return res
+
+        self.mock_ensure_conn.return_value = MagicMock(loginid="DOT93349738", currency="USD")
+        self.mock_sleep.reset_mock()
+        with patch.object(engine, "execute_trade_cycle", side_effect=two_cycles):
+            asyncio.run(engine.run())
+
+        slept_durations = [call.args[0] for call in self.mock_sleep.call_args_list]
+        self.assertEqual(slept_durations, [5.0, 5.0])
+        self.assertNotIn(60.0, slept_durations)
+
+    @patch("modules.dbot_engine.DBotEngine.refresh_balance", new_callable=AsyncMock)
+    @patch("modules.dbot_engine.DBotEngine.get_proposal", new_callable=AsyncMock)
+    @patch("modules.dbot_engine.DBotEngine.buy_contract", new_callable=AsyncMock)
+    @patch("modules.dbot_engine.DBotEngine.wait_for_settlement", new_callable=AsyncMock)
+    def test_win_rate_log_and_exit_spot_accuracy(self, mock_settle, mock_buy, mock_prop, mock_bal):
+        """Regression test (Bug 4): First win logs WR: 100.0% (not 0.0%) and prefers exit_spot over current_spot."""
+        mock_bal.return_value = 1000.0
+        mock_prop.return_value = {"id": "prop-w1", "ask_price": 2.0, "payout": 3.77}
+        mock_buy.return_value = {"contract_id": 7777, "buy_price": 2.0}
+        mock_settle.return_value = {
+            "status": "won",
+            "profit": 1.77,
+            "payout": 3.77,
+            "entry_spot_display_value": "2052.48",
+            "exit_spot_display_value": "2052.10",
+            "current_spot_display_value": "2052.75",
+        }
+
+        with self.assertLogs("dbot_engine", level="INFO") as cm:
+            asyncio.run(self.engine.execute_trade_cycle())
+
+        win_logs = [m for m in cm.output if "[WIN]" in m]
+        self.assertEqual(len(win_logs), 1)
+        self.assertIn("WR: 100.0%", win_logs[0])
+        self.assertIn("Entry: 2052.48 -> Exit: 2052.10", win_logs[0])
 
 
 if __name__ == "__main__":

@@ -117,6 +117,10 @@ class DBotEngine:
         self.start_balance: float | None = None
         self.current_balance: float | None = None
         self.is_running: bool = False
+        self._last_cycle_traded: bool = False
+        self._last_cycle_slept_cooldown: bool = False
+        self._last_veto_log_ts: float = 0.0
+        self._last_veto_key: str = ""
 
         self.state_mgr = SessionStateManager()
         reset_requested = (
@@ -359,8 +363,9 @@ class DBotEngine:
         with seamless fallback to polling if subscription stream drops.
         """
         if timeout_s is None:
-            # Dynamic timeout based on contract duration + 25s buffer
-            duration_s = self.duration if self.duration_unit in ("s", "t") else self.duration * 60
+            # Dynamic timeout based on contract duration + 25s buffer (account for adaptive HTF duration)
+            effective_dur = max(self.duration, self.htf_duration) if self.adaptive_duration else self.duration
+            duration_s = effective_dur if self.duration_unit in ("s", "t") else effective_dur * 60
             timeout_s = max(duration_s + 25.0, 30.0)
         api = await self._ensure_connection()
 
@@ -476,6 +481,9 @@ class DBotEngine:
           7. Martingale scaling or win reset.
           8. Atomic session persistence.
         """
+        self._last_cycle_traded = False
+        self._last_cycle_slept_cooldown = False
+
         # Ensure WebSocket session is active and healthy before evaluating trades
         try:
             await self._ensure_connection()
@@ -621,10 +629,15 @@ class DBotEngine:
 
         # Strict Entry Conviction Filter (Prevents churning low-probability noise)
         if conviction < self.min_conviction:
-            log.info(
-                f"⏳ [FILTER VETO] Signal conviction ({conviction*100:.0f}%) < threshold ({self.min_conviction*100:.0f}%). "
-                f"Setup: {rationale}. Waiting for high-probability trigger..."
-            )
+            now_ts = time.time()
+            veto_key = f"{conviction:.2f}:{rationale.split('(')[0].strip()}"
+            if (now_ts - self._last_veto_log_ts) >= 30.0 or veto_key != self._last_veto_key:
+                log.info(
+                    f"⏳ [FILTER VETO] Signal conviction ({conviction*100:.0f}%) < threshold ({self.min_conviction*100:.0f}%). "
+                    f"Setup: {rationale}. Waiting for high-probability trigger..."
+                )
+                self._last_veto_log_ts = now_ts
+                self._last_veto_key = veto_key
             veto_delay = getattr(config, "DBOT_VETO_RETRY_DELAY_S", 5.0)
             if veto_delay > 0:
                 await asyncio.sleep(veto_delay)
@@ -735,6 +748,7 @@ class DBotEngine:
             await asyncio.sleep(3.0)
             return True
 
+        self._last_cycle_traded = True
         contract_id = int(buy_data["contract_id"])
         contract_tag = f"{target_contract} [{barrier}]" if barrier else target_contract
         log.info(
@@ -756,15 +770,15 @@ class DBotEngine:
         entry_spot = poc.get("entry_spot_display_value") or poc.get("entry_spot", "N/A")
         exit_tick = (
             poc.get("exit_tick_display_value")
+            or poc.get("exit_spot_display_value")
             or poc.get("exit_tick")
+            or poc.get("exit_spot")
             or poc.get("current_spot_display_value")
             or poc.get("current_spot", "N/A")
         )
 
         self.session_pnl += profit
         await self.refresh_balance()
-
-        win_rate = (self.total_wins / self.total_trades) * 100 if self.total_trades > 0 else 0.0
 
         # Update Institutional Daily Tracking
         self.daily_trades += 1
@@ -776,6 +790,7 @@ class DBotEngine:
             self.consecutive_wins += 1
             self.consecutive_losses = 0
             self.daily_wins += 1
+            win_rate = (self.total_wins / self.total_trades) * 100 if self.total_trades > 0 else 0.0
 
             if self.staking_strategy == "DALEMBERT":
                 # D'Alembert: decrease stake by 1 unit on win (floor: base_stake)
@@ -799,6 +814,7 @@ class DBotEngine:
             self.consecutive_losses += 1
             self.consecutive_wins = 0
             self.daily_losses += 1
+            win_rate = (self.total_wins / self.total_trades) * 100 if self.total_trades > 0 else 0.0
 
             if self.staking_strategy == "DALEMBERT":
                 # D'Alembert: increase stake by 1 unit on loss (ceiling: max_stake)
@@ -848,6 +864,7 @@ class DBotEngine:
             log.info(
                 f"⏳ [SNIPER POST-LOSS COOLDOWN] Cooling off for {self.post_loss_cooldown:.0f}s to allow toxic microstructure regime to clear..."
             )
+            self._last_cycle_slept_cooldown = True
             await asyncio.sleep(self.post_loss_cooldown)
 
         return True
@@ -891,8 +908,20 @@ class DBotEngine:
                 should_continue = await self.execute_trade_cycle()
                 if not should_continue:
                     break
-                if self.inter_trade_delay > 0:
-                    await asyncio.sleep(self.inter_trade_delay)
+                # Only apply inter-trade delay when a trade actually executed (not on 5s filter vetoes or cooldowns),
+                # and don't double-sleep on top of post_loss_cooldown or delay entering max_loss_streak circuit breaker.
+                if (
+                    self._last_cycle_traded
+                    and self.inter_trade_delay > 0
+                    and self.consecutive_losses < self.max_loss_streak
+                ):
+                    remaining_delay = (
+                        max(0.0, self.inter_trade_delay - self.post_loss_cooldown)
+                        if self._last_cycle_slept_cooldown
+                        else self.inter_trade_delay
+                    )
+                    if remaining_delay > 0:
+                        await asyncio.sleep(remaining_delay)
 
         except asyncio.CancelledError:
             log.info("DBot trading loop cancelled.")
