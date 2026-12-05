@@ -14,13 +14,14 @@ import os
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import config
 from modules import connector
 from modules.direction_engine import determine_contract_direction
 from modules.session_state import SessionStateManager
 from modules.ai_trade_filter import get_ai_trade_filter
+from modules.email_notifier import get_email_notifier
 
 log = logging.getLogger("dbot_engine")
 
@@ -121,6 +122,8 @@ class DBotEngine:
         self._last_cycle_slept_cooldown: bool = False
         self._last_veto_log_ts: float = 0.0
         self._last_veto_key: str = ""
+        self.notifier = get_email_notifier()
+        self._bg_tasks: set = set()
 
         self.state_mgr = SessionStateManager()
         reset_requested = (
@@ -157,11 +160,46 @@ class DBotEngine:
                 self.daily_wins = int(saved.get("daily_wins", 0))
                 self.daily_losses = int(saved.get("daily_losses", 0))
             else:
-                self._reset_daily_metrics(today_utc)
+                self._reset_daily_metrics(today_utc, notify=False)
 
-    def _reset_daily_metrics(self, new_date_utc: str):
+    def _spawn_bg(self, coro):
+        """Fire-and-forget a background coroutine (keeps a strong ref so it isn't GC'd mid-flight)."""
+        try:
+            task = asyncio.get_running_loop().create_task(coro)
+        except RuntimeError:
+            coro.close()
+            return None
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    def _engine_snapshot(self) -> dict:
+        return {
+            "session_pnl": self.session_pnl,
+            "consecutive_losses": self.consecutive_losses,
+            "total_wins": self.total_wins,
+            "total_losses": self.total_losses,
+            "daily_net_pnl": self.daily_net_pnl,
+            "daily_trades": self.daily_trades,
+        }
+
+    async def _send_daily_report(self, date_utc: str, snapshot: dict):
+        try:
+            api = await self._ensure_connection()
+            await self.notifier.send_daily_report(api, date_utc, engine_snapshot=snapshot)
+        except Exception as e:
+            log.error(f"📧 Daily report task failed for {date_utc}: {e}")
+
+    def _alert(self, key: str, subject: str, body: str, throttle_s: float = 1800.0):
+        if self.notifier.enabled:
+            self._spawn_bg(self.notifier.send_alert(key, subject, body, throttle_s=throttle_s))
+
+    def _reset_daily_metrics(self, new_date_utc: str, notify: bool = True):
         """Reset intraday metrics when UTC calendar day rolls over midnight."""
         log.info(f"🌅 [DAILY ROLLOVER] Resetting daily metrics for fresh UTC day: {new_date_utc}")
+        prev_date = self.daily_date_utc
+        if notify and self.notifier.enabled and prev_date and prev_date != new_date_utc:
+            self._spawn_bg(self._send_daily_report(prev_date, self._engine_snapshot()))
         self.daily_date_utc = new_date_utc
         self.daily_net_pnl = 0.0
         self.daily_staked_total = 0.0
@@ -188,6 +226,15 @@ class DBotEngine:
         log.warning("   Trading halted until 00:00 UTC to protect capital.")
         log.warning("=" * 80)
         self._save_current_state(status="DAILY_LIMIT_HALT")
+        self._alert(
+            f"daily_limit_{self.daily_date_utc}",
+            f"Daily limit reached — trading halted until 00:00 UTC",
+            f"{reason}\n\nDaily Net P&L: ${self.daily_net_pnl:+.2f}\n"
+            f"Staked today: ${self.daily_staked_total:.2f}\n"
+            f"Record: {self.daily_wins}W / {self.daily_losses}L in {self.daily_trades} trades\n"
+            f"Balance: ${self.current_balance or 0.0:,.2f}",
+            throttle_s=86400.0,
+        )
 
         while self.is_running:
             current_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -601,6 +648,15 @@ class DBotEngine:
                     )
                     log.warning("=" * 80)
                     self._save_current_state(status="STREAK_COOLDOWN")
+                    self._alert(
+                        "streak_breaker",
+                        f"{self.consecutive_losses} consecutive losses — {mins:.0f}m cooldown",
+                        f"Streak circuit breaker tripped ({self.consecutive_losses} losses in a row).\n"
+                        f"Trading paused for {mins:.0f} minutes.\n\n"
+                        f"Daily Net P&L: ${self.daily_net_pnl:+.2f} ({self.daily_wins}W / {self.daily_losses}L)\n"
+                        f"Cycle P&L: ${self.session_pnl:+.2f}\n"
+                        f"Balance: ${self.current_balance or 0.0:,.2f}",
+                    )
                     await asyncio.sleep(self.streak_cooldown)
                     self.current_stake = self.base_stake
                     self.consecutive_losses = 0
@@ -693,6 +749,13 @@ class DBotEngine:
                 f"Trading halted."
             )
             self._save_current_state(status="INSUFFICIENT_FUNDS")
+            if self.notifier.enabled:
+                await self.notifier.send_alert(
+                    "insufficient_funds",
+                    "Insufficient balance — bot HALTED",
+                    f"Balance ${current_bal:.2f} is below next stake ${stake_to_use:.2f}. Trading stopped.",
+                    throttle_s=0.0,
+                )
             return False
 
         self.total_trades += 1
@@ -903,6 +966,14 @@ class DBotEngine:
                 )
                 return
 
+        # Catch-up: if the container was down at 00:00 UTC, send yesterday's report on startup (deduped)
+        if self.notifier.enabled:
+            yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+            if not self.notifier.already_sent(yesterday):
+                log.info(f"📧 Daily report for {yesterday} not yet sent — queuing catch-up email.")
+                self._spawn_bg(self._send_daily_report(yesterday, self._engine_snapshot()))
+            log.info(f"📧 Email alerts active → {', '.join(self.notifier.recipients)}")
+
         try:
             while self.is_running:
                 should_continue = await self.execute_trade_cycle()
@@ -927,7 +998,18 @@ class DBotEngine:
             log.info("DBot trading loop cancelled.")
         except Exception as e:
             log.error(f"Unexpected error in DBot execution loop: {e}", exc_info=True)
+            if self.notifier.enabled:
+                await self.notifier.send_alert(
+                    "engine_crash",
+                    "Engine crashed — container will auto-restart",
+                    f"{type(e).__name__}: {e}\n\nDocker restart policy 'always' should relaunch the bot. "
+                    f"Check: docker compose logs --tail=100 flipper-bot",
+                    throttle_s=600.0,
+                )
         finally:
+            # Let any in-flight emails finish before shutdown
+            if self._bg_tasks:
+                await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
             self.is_running = False
             final_bal = await self.refresh_balance()
             win_rate = (self.total_wins / self.total_trades * 100) if self.total_trades > 0 else 0.0
