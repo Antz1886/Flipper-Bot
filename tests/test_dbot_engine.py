@@ -206,7 +206,7 @@ class TestDirectionEngine(unittest.TestCase):
         self.assertIn("exhaustion pullback", rationale)
 
     def test_htf_streak_dampening_blocks_single_m1_at_2l(self):
-        """Regression test (Bug 4): HTF entries must apply streak dampening (blocks single-M1 86% -> 78% at 2L)."""
+        """Regression test (Bug 4): HTF entries apply -2%/loss dampening (blocks single-M1 86% -> 82% at 2L)."""
         prices = [1600.0 - (i * 0.3) for i in range(20)] + [1594.5, 1595.0, 1594.8]
         dir_res, conv_res, rationale = evaluate_tick_bias(
             prices=prices,
@@ -216,9 +216,61 @@ class TestDirectionEngine(unittest.TestCase):
             consecutive_losses=2,
         )
         self.assertEqual(dir_res, "PUT")
-        self.assertAlmostEqual(conv_res, 0.78, places=2)
+        self.assertAlmostEqual(conv_res, 0.82, places=2)
         self.assertLess(conv_res, 0.85)
-        self.assertIn("STREAK DAMPENED: 2L (-8% penalty)", rationale)
+        self.assertIn("STREAK DAMPENED: 2L (-4% penalty)", rationale)
+
+    def test_htf_dual_consensus_clears_gate_at_2l_no_deadlock(self):
+        """Validates that Dual-HTF structural entries (94% -> 90%) still clear the 85% gate at 2L."""
+        prices = [1600.0 - (i * 0.3) for i in range(20)] + [1594.5, 1595.0, 1594.8]
+        dir_res, conv_res, rationale = evaluate_tick_bias(
+            prices=prices,
+            htf_trend="BEARISH",
+            tick_rsi=54.0,
+            dual_htf_aligned=True,
+            consecutive_losses=2,
+        )
+        self.assertEqual(dir_res, "PUT")
+        self.assertAlmostEqual(conv_res, 0.90, places=2)
+        self.assertGreaterEqual(conv_res, 0.85)
+        self.assertIn("STREAK DAMPENED: 2L (-4% penalty)", rationale)
+
+    def test_neutral_htf_overbought_put_vetoed_without_mean_reversion_and_er(self):
+        """Validates that Neutral-HTF 15s overbought PUT fades are blocked when H >= 0.48 or ER < 0.45."""
+        # Sharp upward spike ending with 1 down tick (overbought Z >= 2.0, RSI >= 68, but non-mean-reverting)
+        prices = [1600.0 + (i * 0.1) for i in range(20)] + [1603.0, 1605.0, 1607.0, 1606.5]
+        with patch("modules.direction_engine._calculate_hurst_exponent", return_value=0.50):
+            dir_res, conv_res, _ = evaluate_tick_bias(
+                prices=prices,
+                htf_trend="NEUTRAL",
+                tick_rsi=74.0,
+                consecutive_losses=0,
+            )
+            self.assertLess(conv_res, 0.85)
+
+        # Even if mean-reverting (H = 0.42), low ER (< 0.45) must still veto the fade
+        with patch("modules.direction_engine._calculate_hurst_exponent", return_value=0.42), \
+             patch("modules.direction_engine._calculate_efficiency_ratio", return_value=0.30):
+            _, conv_low_er, _ = evaluate_tick_bias(
+                prices=prices,
+                htf_trend="NEUTRAL",
+                tick_rsi=74.0,
+                consecutive_losses=0,
+            )
+            self.assertLess(conv_low_er, 0.85)
+
+        # Confirmed mean-reverting (H = 0.42) AND ER >= 0.45 passes at 0.90
+        with patch("modules.direction_engine._calculate_hurst_exponent", return_value=0.42), \
+             patch("modules.direction_engine._calculate_efficiency_ratio", return_value=0.55):
+            dir_ok, conv_ok, rat_ok = evaluate_tick_bias(
+                prices=prices,
+                htf_trend="NEUTRAL",
+                tick_rsi=74.0,
+                consecutive_losses=0,
+            )
+            self.assertEqual(dir_ok, "PUT")
+            self.assertAlmostEqual(conv_ok, 0.90, places=2)
+            self.assertIn("Overbought confirmed statistical reversal", rat_ok)
 
     def test_bullish_htf_falling_knife_rsi_31_vetoed(self):
         """Regression test: Bullish HTF dip with RSI 31.5 (near collapsing cliff) must be vetoed."""
@@ -635,12 +687,13 @@ class TestDBotEngine(unittest.TestCase):
         self.assertIn("Daily Stake Budget", mock_wait.call_args[0][0])
 
     def test_daily_rollover_resets_metrics(self):
-        """Validates that UTC date change resets daily metrics to 0."""
+        """Validates that UTC date change resets daily metrics and loss streak to 0."""
         engine = DBotEngine(persist_session=False, use_streaming=False)
         engine.daily_date_utc = "2026-10-30"
         engine.daily_net_pnl = -45.0
         engine.daily_staked_total = 48.0
         engine.daily_trades = 20
+        engine.consecutive_losses = 2
 
         # Simulate rollover to 2026-10-31
         rolled = engine._check_and_roll_daily_utc()
@@ -648,6 +701,7 @@ class TestDBotEngine(unittest.TestCase):
         self.assertEqual(engine.daily_net_pnl, 0.0)
         self.assertEqual(engine.daily_staked_total, 0.0)
         self.assertEqual(engine.daily_trades, 0)
+        self.assertEqual(engine.consecutive_losses, 0)
 
     @patch("modules.dbot_engine.DBotEngine.refresh_balance", new_callable=AsyncMock)
     @patch("modules.dbot_engine.DBotEngine.get_proposal", new_callable=AsyncMock)

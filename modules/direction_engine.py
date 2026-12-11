@@ -329,9 +329,14 @@ def evaluate_htf_trend(candles: list[dict]) -> Tuple[str, float, float]:
 def _apply_streak_dampening(
     direction: str, conviction: float, rationale: str, consecutive_losses: int
 ) -> Tuple[str, float, str]:
-    """Progressively dampen conviction across ALL signal paths following consecutive losses."""
+    """Progressively dampen conviction across ALL signal paths following consecutive losses.
+
+    Uses -2% per loss (capped at -4% before the 3L 15m circuit breaker triggers) so marginal
+    single-HTF setups (86%) are filtered out on a streak while strong Dual-HTF setups (90%-94%)
+    still clear the 85% conviction gate without causing a 2L trading deadlock.
+    """
     if consecutive_losses >= 1 and conviction > 0.45:
-        required_boost = 0.04 * consecutive_losses
+        required_boost = min(0.02 * consecutive_losses, 0.04)
         conviction = max(0.40, round(conviction - required_boost, 4))
         rationale += f" [STREAK DAMPENED: {consecutive_losses}L (-{required_boost*100:.0f}% penalty)]"
     return direction, conviction, rationale
@@ -523,13 +528,20 @@ def evaluate_tick_bias(
             )
 
     # 6. Neutral HTF Mode: Statistical Mean-Reversion Extremes Only
-    # In neutral mode, require mean-reversion regime or strong statistical extreme with reversal confirmation
-    if not is_persistent_trend and (z_score >= 2.0 or (current_price >= upper_bb and z_score >= 1.8)) and tick_rsi >= 68.0 and last_tick_down and up_ticks >= 1:
-        conv = 0.92 if is_mean_reverting else 0.86
+    # Require confirmed mean-reversion regime (H < 0.48) AND ER >= 0.45 on overbought PUT fades
+    # to eliminate unconditioned 15s spike-fades that bleed in random-walk/breakout regimes.
+    if (
+        is_mean_reverting
+        and er >= 0.45
+        and (z_score >= 2.0 or (current_price >= upper_bb and z_score >= 1.8))
+        and tick_rsi >= 68.0
+        and last_tick_down
+        and up_ticks >= 1
+    ):
         return _apply_streak_dampening(
             "PUT",
-            conv,
-            f"Overbought confirmed statistical reversal (Z {z_score:+.2f} >= 2.0, RSI {tick_rsi:.1f}, H {hurst:.2f}, tick reversal confirmed)",
+            0.90,
+            f"Overbought confirmed statistical reversal (Z {z_score:+.2f} >= 2.0, RSI {tick_rsi:.1f}, H {hurst:.2f}, ER {er:.2f}, tick reversal confirmed)",
             consecutive_losses,
         )
     elif not is_persistent_trend and (z_score <= -2.0 or (current_price <= lower_bb and z_score <= -1.8)) and tick_rsi <= 32.0 and last_tick_up and down_ticks >= 1:

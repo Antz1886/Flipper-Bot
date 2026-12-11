@@ -195,8 +195,8 @@ class DBotEngine:
             self._spawn_bg(self.notifier.send_alert(key, subject, body, throttle_s=throttle_s))
 
     def _reset_daily_metrics(self, new_date_utc: str, notify: bool = True):
-        """Reset intraday metrics when UTC calendar day rolls over midnight."""
-        log.info(f"🌅 [DAILY ROLLOVER] Resetting daily metrics for fresh UTC day: {new_date_utc}")
+        """Reset intraday metrics and loss streak when UTC calendar day rolls over midnight."""
+        log.info(f"🌅 [DAILY ROLLOVER] Resetting daily metrics and loss streak for fresh UTC day: {new_date_utc}")
         prev_date = self.daily_date_utc
         if notify and self.notifier.enabled and prev_date and prev_date != new_date_utc:
             self._spawn_bg(self._send_daily_report(prev_date, self._engine_snapshot()))
@@ -206,6 +206,7 @@ class DBotEngine:
         self.daily_trades = 0
         self.daily_wins = 0
         self.daily_losses = 0
+        self.consecutive_losses = 0
 
     def _check_and_roll_daily_utc(self) -> bool:
         """Check if UTC date has changed and reset metrics if rolled over."""
